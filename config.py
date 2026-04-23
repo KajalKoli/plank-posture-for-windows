@@ -42,7 +42,7 @@ SENSITIVITY_PRESETS = {
         "hip_threshold": 0.025,
         "head_up_threshold": 0.035,
         "head_down_threshold": 0.14,
-        "consecutive_frames": 8,
+        "consecutive_frames": 1,  # Temporarily lowered for testing
         "cooldown": 4.0,
     },
     "high": {

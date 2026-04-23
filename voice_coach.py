@@ -1,36 +1,28 @@
 """
-Voice coach: plays spoken corrections via Gradium TTS.
+Voice coach: plays spoken corrections via Google TTS + pygame.
 
-Architecture (mirrors faceguard)
----------------------------------
+Architecture
+------------
 - A background worker thread serialises all speech so clips never overlap.
 - Per-issue cooldowns prevent the same note from repeating too quickly.
 - The queue is capped at 1: if a clip is already queued, new alerts are dropped
   rather than stacking up.
-- Gradium's async `tts()` is called via `asyncio.run()` inside the worker thread.
-- The resulting WAV bytes are saved to a temp file and played with `afplay`.
-- Requires GRADIUM_API_KEY to be set; raises RuntimeError on startup otherwise.
+- TTS generation happens in worker thread to avoid blocking main loop.
+- Audio is cached to avoid re-generating the same messages.
 """
 
-import asyncio
-import os
 import queue
-import subprocess
 import tempfile
 import threading
 import time
+from pathlib import Path
 
-import gradium.client
-
-from config import GRADIUM_VOICE_ID
-
+import pygame
+from gtts import gTTS
 
 class VoiceCoach:
     """
-    Thread-safe voice alert manager backed exclusively by Gradium TTS.
-
-    Requires GRADIUM_API_KEY to be set in the environment; raises RuntimeError
-    at construction time if the key is absent or the client cannot be created.
+    Thread-safe voice alert manager using Google TTS + pygame audio.
 
     Usage
     -----
@@ -41,40 +33,24 @@ class VoiceCoach:
     """
 
     def __init__(self) -> None:
-        self._gradium_client = self._init_gradium()
-        self._voice_id = GRADIUM_VOICE_ID or None
-
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=1)
         self._cooldowns: dict[str, float] = {}
         self._lock = threading.Lock()
+        self._audio_cache: dict[str, str] = {}  # Cache: text -> temp audio file path
+        self._tmp_dir = Path(tempfile.gettempdir()) / "plank_coach_audio"
+        self._tmp_dir.mkdir(exist_ok=True)
+
+        # Initialize pygame mixer for audio playback
+        try:
+            pygame.mixer.init()
+            print("[VoiceCoach] Pygame mixer initialized")
+        except Exception as e:
+            print(f"[VoiceCoach] Pygame init error: {e}")
 
         self._worker = threading.Thread(
             target=self._run, daemon=True, name="voice-worker"
         )
         self._worker.start()
-
-    # ------------------------------------------------------------------
-    # Initialisation
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _init_gradium() -> gradium.client.GradiumClient:
-        """
-        Create and return a Gradium client.  Raises RuntimeError if the API key
-        is missing or the client cannot be initialised.
-        """
-        api_key = os.environ.get("GRADIUM_API_KEY", "").strip()
-        if not api_key:
-            raise RuntimeError(
-                "[VoiceCoach] GRADIUM_API_KEY is not set. "
-                "Export GRADIUM_API_KEY=<your-key> before running."
-            )
-        try:
-            client = gradium.client.GradiumClient(api_key=api_key)
-            print("[VoiceCoach] Gradium TTS ready.")
-            return client
-        except Exception as exc:
-            raise RuntimeError(f"[VoiceCoach] Gradium init failed: {exc}") from exc
 
     # ------------------------------------------------------------------
     # Public interface
@@ -89,10 +65,12 @@ class VoiceCoach:
         now = time.monotonic()
         with self._lock:
             if now - self._cooldowns.get(issue_key, 0.0) < cooldown:
+                print(f"[VoiceCoach] Alert suppressed (cooldown): {issue_key}")
                 return False
             self._cooldowns[issue_key] = now
         try:
             self._queue.put_nowait(message)
+            print(f"[VoiceCoach] Alert queued: {message}")
             return True
         except queue.Full:
             return False
@@ -109,6 +87,7 @@ class VoiceCoach:
     # ------------------------------------------------------------------
 
     def _run(self) -> None:
+        """Main worker loop: wait for messages and play audio."""
         while True:
             item = self._queue.get()
             if item is None:
@@ -116,37 +95,33 @@ class VoiceCoach:
             self._speak(item)
 
     def _speak(self, text: str) -> None:
+        """Generate TTS audio and play it."""
+        print(f"[VoiceCoach] Speaking: {text}")
         try:
-            self._speak_gradium(text)
+            # Check cache first
+            if text not in self._audio_cache:
+                # Generate audio file
+                audio_path = self._tmp_dir / f"{hash(text) & 0x7fffffff}.mp3"
+                if not audio_path.exists():
+                    print(f"[VoiceCoach] Generating audio...")
+                    tts = gTTS(text=text, lang='en', slow=False)
+                    tts.save(str(audio_path))
+                    print(f"[VoiceCoach] Audio saved to {audio_path}")
+                self._audio_cache[text] = str(audio_path)
+
+            # Play the audio
+            audio_file = self._audio_cache[text]
+            pygame.mixer.music.load(audio_file)
+            pygame.mixer.music.play()
+            print(f"[VoiceCoach] Playing audio...")
+            
+            # Wait for audio to finish
+            while pygame.mixer.music.get_busy():
+                time.sleep(0.1)
+            print(f"[VoiceCoach] Audio finished")
+
         except Exception as exc:
-            print(f"[VoiceCoach] Gradium error (utterance skipped): {exc}")
+            print(f"[VoiceCoach] TTS error: {exc}")
 
-    # ------------------------------------------------------------------
-    # Gradium backend
-    # ------------------------------------------------------------------
 
-    def _speak_gradium(self, text: str) -> None:
-        """Call Gradium TTS, write the WAV to a temp file, play with afplay."""
-        setup = {
-            "model_name": "default",
-            "output_format": "wav",
-        }
-        if self._voice_id:
-            setup["voice_id"] = self._voice_id
-
-        result = asyncio.run(self._gradium_client.tts(setup=setup, text=text))
-
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp.write(result.raw_data)
-            tmp_path = tmp.name
-
-        try:
-            subprocess.run(
-                ["afplay", tmp_path],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-        finally:
-            os.unlink(tmp_path)
 
